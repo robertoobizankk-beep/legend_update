@@ -233,6 +233,7 @@ function profileView(profile) {
 
 function canReadLead(profile, lead) {
   if (!lead || lead.is_archived === true) return false;
+  if ((lead.in_construction === true || lead.commercial_handoff?.status === "transferred") && !isLeader(profile)) return false;
   if (isLeader(profile)) return true;
   if (lead.owner_id === profile.id || lead.created_by === profile.id) return true;
   if (profile.role === "agent") {
@@ -340,11 +341,30 @@ async function leadAction(sql, profile, input) {
       comment,
       history: [...(previous.history || []), { at: now, by: profile.id, to: targetId, text: `Передано ${target.role === "boss" ? "БОССУ" : "Руководителю"}: ${comment}` }]
     };
-    await save({ owner_id: targetId, commercial_handoff: handoff, construction_stage: lead.construction_stage || "Фундамент" });
+    await save({ owner_id: targetId, commercial_handoff: handoff, in_construction: true,
+      construction_stage: lead.construction_stage || "Фундамент", construction_started_at: lead.construction_started_at || now,
+      construction_transferred_by: profile.id });
     await logChange(sql, lead, profile.id, "Передача коммерческого лида", `Передан ${target.full_name || target.email}: ${comment}`);
+  } else if (input.action === "construction_transfer") {
+    if (!isManagerRole(profile) && profile.role !== "agent" && !isLeader(profile)) throw httpError("Переводить лиды на строительство может только ответственный сотрудник.", 403);
+    if (lead.owner_id !== profile.id || (STAGE_ALIASES[lead.stage] || lead.stage) !== "Сделка" || lead.in_construction === true) {
+      throw httpError("Перевод доступен только для своей карточки на этапе «Сделка» и выполняется один раз.", 409);
+    }
+    const targetId = String(input.target_id || "");
+    const target = await getDoc(sql, "profiles", targetId);
+    if (!target || !["boss", "admin"].includes(target.role) || target.is_active === false) {
+      throw httpError("Выберите активного БОССА или руководителя строительства.", 403);
+    }
+    const stage = String(input.stage || BOSS_STAGES[0]);
+    if (!BOSS_STAGES.includes(stage)) throw httpError("Недопустимый стартовый этап строительства.", 400);
+    await save({ owner_id: targetId, in_construction: true, construction_stage: stage,
+      construction_started_at: now, construction_transferred_at: now, construction_transferred_by: profile.id,
+      construction_sales_stage: lead.stage || "Сделка" });
+    await logChange(sql, lead, profile.id, "Передача в строительную воронку",
+      `Передан ${target.full_name || target.email || "руководителю"} на этап «${stage}»`);
   } else if (input.action === "construction_move") {
-    if (!["boss", "admin"].includes(profile.role) || lead.direction !== "Коммерческое помещение") {
-      throw httpError("Этапы строительства доступны только БОССУ и руководителю для коммерческих лидов.", 403);
+    if (!isLeader(profile) || lead.in_construction !== true) {
+      throw httpError("Управлять строительной воронкой может только БОСС или руководитель.", 403);
     }
     const from = String(lead.construction_stage || "Фундамент");
     const to = String(input.stage || "");
@@ -983,6 +1003,7 @@ async function setDocument(sql, profile, user, input) {
   if (col === "leads") {
     const old = await getDoc(sql, col, id);
     if (old?.is_archived === true) throw httpError("Карточка находится в архиве. Сначала восстановите её.", 403);
+    if (old?.in_construction === true && !isLeader(profile)) throw httpError("Карточка уже передана в строительство и доступна только БОССУ и руководителю.", 403);
     // Идентификатор попадает в HTML-обработчики, поэтому новые id строго проверяются.
     if (!old && !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw httpError("Недопустимый идентификатор.");
     const handoffComment = data.handoff_comment;
@@ -1001,9 +1022,15 @@ async function setDocument(sql, profile, user, input) {
     }
 
     // Коммерческие лиды могут оставаться у менеджера до явной передачи БОССУ/руководителю.
-    if (profile.role !== "boss" && profile.role !== "admin") {
+    if (!isLeader(profile)) {
+      for (const field of ["in_construction", "construction_started_at", "construction_transferred_at", "construction_transferred_by", "construction_sales_stage"]) delete data[field];
       if (old?.construction_stage) data.construction_stage = old.construction_stage;
       else delete data.construction_stage;
+    }
+    if (old) {
+      for (const field of ["in_construction", "construction_stage", "construction_started_at", "construction_transferred_at", "construction_transferred_by", "construction_sales_stage"]) {
+        if (old[field] !== undefined) data[field] = old[field];
+      }
     }
 
     if (old && !isLeader(profile)) {
@@ -1025,7 +1052,10 @@ async function setDocument(sql, profile, user, input) {
           if (!ownerProfile) throw httpError("Для коммерческой заявки агента ответственным необходимо назначить активного БОССА.", 403);
           commercialBossTransfer = true;
           data.commercial_handoff = { by: user.id, from_role: "agent", at: new Date().toISOString(), status: "transferred" };
+          data.in_construction = true;
           data.construction_stage = "Фундамент";
+          data.construction_started_at = new Date().toISOString();
+          data.construction_transferred_by = user.id;
         } else if (profile.role !== "agent" && data.owner_id !== user.id) {
           throw httpError("Менеджер может создавать лиды только на себя.", 403);
         }
@@ -1313,6 +1343,119 @@ async function aiAnalyticsOp(sql, profile, input) {
   }
 }
 
+
+function gradeTestPercent(percent) { return percent >= 90 ? 5 : percent >= 75 ? 4 : percent >= 60 ? 3 : percent >= 40 ? 2 : 1; }
+function testQuestionView(q, reveal) {
+  const out={id:String(q.id||""),type:q.type==="free_text"?"free_text":"single_choice",text:String(q.text||""),options:Array.isArray(q.options)?q.options:[],max_points:Number(q.max_points)||1};
+  if(reveal){out.correct_answer=String(q.correct_answer||"");out.rubric=String(q.rubric||"");} return out;
+}
+async function testFreeTextCheck(q,answer) {
+  const key=String(process.env.AI_API_KEY||"").trim(),folder=String(process.env.AI_FOLDER_ID||"").trim();
+  if(!key||!folder)return {manual:true,reason:"ИИ-проверка не настроена"};
+  const endpoint=String(process.env.AI_API_URL||"https://ai.api.cloud.yandex.net/v1/chat/completions");
+  const name=String(process.env.AI_MODEL||"yandexgpt-5.1"),model=name.startsWith("gpt://")?name:"gpt://"+folder+"/"+name;
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),25000);
+  try{
+    const response=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Api-Key "+key,"OpenAI-Project":folder},
+      body:JSON.stringify({model,temperature:0.1,messages:[
+        {role:"system",content:'Оцени учебный ответ по смыслу, не по буквальному совпадению. Синонимы и перефразирование засчитывай. Частично верный ответ получает частичные баллы. Если неоднозначно — manual_review, не ставь ноль. Верни только корректный JSON с ключами "status", "score", "confidence", "reason"; пример: {"status":"correct","score":1,"confidence":0.95,"reason":"Смысл раскрыт верно"}.'},
+        {role:"user",content:JSON.stringify({question:q.text,expected_answer:q.correct_answer,criteria:q.rubric,answer:answer})}
+      ]}),signal:controller.signal});
+    if(!response.ok)return {manual:true,reason:"ИИ временно недоступен"};
+    const data=await response.json(),raw=data.choices&&data.choices[0]&&data.choices[0].message&&data.choices[0].message.content;
+    const parsed=JSON.parse(String(raw||"").trim().replace(/^\x60\x60\x60(?:json)?\s*/i,"").replace(/\s*\x60\x60\x60$/,"")),confidence=Math.max(0,Math.min(1,Number(parsed.confidence)||0)),scoreValue=Number(parsed.score),score=Math.max(0,Math.min(1,Number.isFinite(scoreValue)?scoreValue:(parsed.status==="correct"?1:0)));
+    if(parsed.status==="manual_review"||confidence<0.75||!["correct","partial","incorrect"].includes(parsed.status))return {manual:true,reason:String(parsed.reason||"Нужна ручная проверка")};
+    return {manual:false,status:parsed.status,score:parsed.status==="incorrect"?0:score,reason:String(parsed.reason||"")};
+  }catch(e){return {manual:true,reason:"Не удалось надёжно оценить смысл ответа"}}
+  finally{clearTimeout(timer)}
+}
+async function testsOp(sql,profile,input){
+  if(profile.role==="agent")throw httpError("Тестирование доступно менеджерам и руководству. Агентам доступ закрыт.",403);
+  const leader=isLeader(profile),manager=isManagerRole(profile);if(!leader&&!manager)throw httpError("Недостаточно прав для тестирования.",403);
+  const action=String(input.action||"list"),tests=await getCollection(sql,"tests"),attempts=await getCollection(sql,"test_attempts");
+  const now=new Date().toISOString(),managers=(await getCollection(sql,"profiles")).filter(p=>isManagerRole(p)&&p.is_active!==false);
+  const cleanAttempt=a=>{const t=tests.find(x=>x.id===a.test_id);return {id:a.id,test_id:a.test_id,test_title:t?t.title:a.test_title,
+    manager_id:a.manager_id,manager_name:a.manager_name,status:a.status,started_at:a.started_at,submitted_at:a.submitted_at,
+    reviewed_at:a.reviewed_at||null,grade:a.grade===undefined?null:a.grade,percent:a.percent===undefined?null:a.percent,
+    review_comment:a.review_comment||"",answers:a.answers||[],questions:(a.questions_snapshot||[]).map(q=>testQuestionView(q,leader))};};
+  if(action==="list"){
+    const visibleTests=tests.filter(t=>leader||(t.status==="published"&&(t.assigned_to||[]).includes(profile.id))).map(t=>({
+      id:t.id,title:t.title,description:t.description||"",status:t.status,due_at:t.due_at||null,assigned_to:leader?(t.assigned_to||[]):undefined,
+      assigned_count:(t.assigned_to||[]).length,question_count:(t.questions||[]).length,version:t.version||1,created_at:t.created_at,
+      questions:leader?(t.questions||[]).map(q=>testQuestionView(q,true)):undefined}));
+    return {tests:visibleTests,attempts:attempts.filter(a=>leader||a.manager_id===profile.id).map(cleanAttempt),
+      managers:leader?managers.map(p=>({id:p.id,name:p.full_name||p.email})):[]};
+  }
+  if(action==="create"||action==="update"){
+    if(!leader)throw httpError("Создавать тесты может только БОСС или руководитель.",403);
+    const d=input.test||{},title=String(d.title||"").trim(),questions=Array.isArray(d.questions)?d.questions:[];
+    if(!title||!questions.length||questions.length>50)throw httpError("Укажите название и от 1 до 50 вопросов.",400);
+    const normalized=questions.map((q,i)=>{
+      const type=q.type==="free_text"?"free_text":"single_choice",text=String(q.text||"").trim();
+      const options=type==="single_choice"&&Array.isArray(q.options)?q.options.map(x=>String(x).trim()).filter(Boolean).slice(0,10):[];
+      const correct=String(q.correct_answer||"").trim(),rubric=String(q.rubric||"").trim();
+      if(!text)throw httpError("Не заполнен вопрос "+(i+1),400);
+      if(type==="single_choice"&&(options.length<2||!options.includes(correct)))throw httpError("Вопрос "+(i+1)+": проверьте варианты и правильный ответ.",400);
+      if(type==="free_text"&&(!correct||!rubric))throw httpError("Для открытого вопроса задайте эталонный ответ и критерии оценки.",400);
+      return {id:String(q.id||randomUUID()),type,text,options,correct_answer:correct,rubric,max_points:Math.max(1,Math.min(100,Number(q.max_points)||1))};
+    });
+    const id=action==="update"?String(input.id||""):randomUUID(),old=action==="update"?tests.find(t=>t.id===id):null;
+    if(action==="update"&&!old)throw httpError("Тест не найден.",404);
+    if(old&&attempts.some(a=>a.test_id===id&&a.status!=="in_progress"))throw httpError("Нельзя менять тест после отправки ответов. Создайте новый тест.",409);
+    const record={...(old||{}),id,title,description:String(d.description||""),questions:normalized,status:old?old.status:"draft",
+      assigned_to:old?old.assigned_to||[]:[],due_at:old?old.due_at||null:null,created_by:old?old.created_by:profile.id,
+      created_at:old?old.created_at:now,updated_at:now,version:(old?old.version||0:0)+1};
+    await putDoc(sql,"tests",id,record);return {ok:true,id};
+  }
+  if(action==="publish"){
+    if(!leader)throw httpError("Публиковать тесты может только руководство.",403);
+    const id=String(input.id||""),test=tests.find(t=>t.id===id),assigned=Array.isArray(input.assigned_to)?Array.from(new Set(input.assigned_to.map(String))):[];
+    if(!test)throw httpError("Тест не найден.",404);
+    if(!assigned.length||assigned.some(id=>!managers.some(p=>p.id===id)))throw httpError("Назначьте тест хотя бы одному активному менеджеру.",400);
+    const due=String(input.due_at||"");if(due&&!/^\d{4}-\d{2}-\d{2}$/.test(due))throw httpError("Некорректный срок.",400);
+    await putDoc(sql,"tests",id,{...test,status:"published",assigned_to:assigned,due_at:due||null,published_at:now,updated_at:now});return {ok:true};
+  }
+  if(action==="start"){
+    if(!manager)throw httpError("Проходить тесты могут только менеджеры.",403);
+    const id=String(input.id||""),test=tests.find(t=>t.id===id);
+    if(!test||test.status!=="published"||!(test.assigned_to||[]).includes(profile.id))throw httpError("Тест вам не назначен.",403);
+    if(test.due_at&&test.due_at<now.slice(0,10))throw httpError("Срок прохождения истёк.",409);
+    const active=attempts.find(a=>a.test_id===id&&a.manager_id===profile.id&&a.status==="in_progress");
+    if(active)return {attempt:{id:active.id,test_id:id,test_title:test.title,status:active.status,questions:active.questions_snapshot.map(q=>testQuestionView(q,false))}};
+    const attempt={id:randomUUID(),test_id:id,test_title:test.title,manager_id:profile.id,manager_name:profile.full_name||profile.email,
+      status:"in_progress",started_at:now,questions_snapshot:(test.questions||[]).map(q=>({...q})),answers:[]};
+    await putDoc(sql,"test_attempts",attempt.id,attempt);
+    return {attempt:{id:attempt.id,test_id:id,test_title:test.title,status:attempt.status,questions:attempt.questions_snapshot.map(q=>testQuestionView(q,false))}};
+  }
+  if(action==="submit"){
+    if(!manager)throw httpError("Отправлять ответы может только менеджер.",403);
+    const id=String(input.attempt_id||""),attempt=attempts.find(a=>a.id===id);
+    if(!attempt||attempt.manager_id!==profile.id)throw httpError("Попытка не найдена.",404);
+    if(attempt.status!=="in_progress")throw httpError("Ответы уже отправлены и заблокированы.",409);
+    const supplied=input.answers&&typeof input.answers==="object"?input.answers:{},answers=[],reviewIds=[];let points=0,total=0;
+    for(const q of attempt.questions_snapshot||[]){
+      const value=String(supplied[q.id]||"").trim().slice(0,10000),max=Number(q.max_points)||1;total+=max;
+      if(q.type==="single_choice"){const ok=value===String(q.correct_answer||""),earned=ok?max:0;points+=earned;answers.push({question_id:q.id,answer:value,auto_status:ok?"correct":"incorrect",points:earned,max_points:max});}
+      else{const check=await testFreeTextCheck(q,value);if(check.manual){reviewIds.push(q.id);answers.push({question_id:q.id,answer:value,auto_status:"manual_review",review_hint:check.reason,points:null,max_points:max});}
+        else{const earned=Math.round(max*check.score*100)/100;points+=earned;answers.push({question_id:q.id,answer:value,auto_status:check.status,auto_reason:check.reason,points:earned,max_points:max});}}
+    }
+    const percent=total?Math.round(points/total*100):0,checked=reviewIds.length===0;
+    await putDoc(sql,"test_attempts",id,{...attempt,answers,auto_points:points,total_points:total,percent,status:checked?"checked":"pending_review",
+      grade:checked?gradeTestPercent(percent):null,submitted_at:now,needs_review_question_ids:reviewIds});
+    return {ok:true,status:checked?"checked":"pending_review",percent:checked?percent:null,grade:checked?gradeTestPercent(percent):null,
+      message:checked?"Тест проверен автоматически.":"Ответы отправлены. Неоднозначные ответы проверит руководство."};
+  }
+  if(action==="review"){
+    if(!leader)throw httpError("Проверять тесты может только руководство.",403);
+    const id=String(input.attempt_id||""),attempt=attempts.find(a=>a.id===id),grade=Number(input.grade);
+    if(!attempt||!["pending_review","checked"].includes(attempt.status))throw httpError("Нет завершённой попытки для проверки или корректировки.",404);
+    if(!Number.isInteger(grade)||grade<1||grade>5)throw httpError("Оценка должна быть от 1 до 5.",400);
+    await putDoc(sql,"test_attempts",id,{...attempt,status:"checked",grade,review_comment:String(input.review_comment||"").slice(0,4000),
+      reviewed_by:profile.id,reviewed_at:now,grade_override:grade,question_reviews:Array.isArray(input.question_reviews)?input.question_reviews:[]});return {ok:true};
+  }
+  throw httpError("Неизвестное действие тестирования.",400);
+}
+
 async function archivedLeadsOp(sql, profile) {
   if (!isLeader(profile)) throw httpError("Архив доступен только руководителю и БОССУ.", 403);
   const [leads, profiles] = await Promise.all([getCollection(sql, "leads"), getCollection(sql, "profiles")]);
@@ -1583,6 +1726,7 @@ export async function handler(event) {
     if (input.op === "push_unsubscribe") return response(200, await pushUnsubscribeOp(sql, profile, input), event);
 
     if (input.op === "all") return response(200, await getAllForUser(sql, profile), event);
+    if (input.op === "tests") return response(200, await testsOp(sql, profile, input), event);
     if (input.op === "archived_leads") return response(200, await archivedLeadsOp(sql, profile), event);
     if (input.op === "automation_scan") return response(200, await automationScanOp(sql, profile), event);
     if (input.op === "ai_daily_plan") return response(200, await aiDailyPlanOp(sql, profile), event);
