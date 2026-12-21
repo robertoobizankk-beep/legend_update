@@ -1022,9 +1022,15 @@ async function setDocument(sql, profile, user, input) {
     }
 
     // Коммерческие лиды могут оставаться у менеджера до явной передачи БОССУ/руководителю.
-    if (profile.role !== "boss" && profile.role !== "admin") {
+    if (!isLeader(profile)) {
+      for (const field of ["in_construction", "construction_started_at", "construction_transferred_at", "construction_transferred_by", "construction_sales_stage"]) delete data[field];
       if (old?.construction_stage) data.construction_stage = old.construction_stage;
       else delete data.construction_stage;
+    }
+    if (old) {
+      for (const field of ["in_construction", "construction_stage", "construction_started_at", "construction_transferred_at", "construction_transferred_by", "construction_sales_stage"]) {
+        if (old[field] !== undefined) data[field] = old[field];
+      }
     }
 
     if (old && !isLeader(profile)) {
