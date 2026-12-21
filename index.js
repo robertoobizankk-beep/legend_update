@@ -1349,7 +1349,7 @@ async function testFreeTextCheck(q,answer) {
   try{
     const response=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Api-Key "+key,"OpenAI-Project":folder},
       body:JSON.stringify({model,temperature:0.1,messages:[
-        {role:"system",content:"Оцени учебный ответ по смыслу, не по буквальному совпадению. Синонимы и перефразирование засчитывай. Частично верный ответ получает частичные баллы. Если неоднозначно — manual_review, не ставь ноль. Верни только корректный JSON с ключами "status", "score", "confidence", "reason"; пример: {"status":"correct","score":1,"confidence":0.95,"reason":"Смысл раскрыт верно"}."},
+        {role:"system",content:'Оцени учебный ответ по смыслу, не по буквальному совпадению. Синонимы и перефразирование засчитывай. Частично верный ответ получает частичные баллы. Если неоднозначно — manual_review, не ставь ноль. Верни только корректный JSON с ключами "status", "score", "confidence", "reason"; пример: {"status":"correct","score":1,"confidence":0.95,"reason":"Смысл раскрыт верно"}.'},
         {role:"user",content:JSON.stringify({question:q.text,expected_answer:q.correct_answer,criteria:q.rubric,answer:answer})}
       ]}),signal:controller.signal});
     if(!response.ok)return {manual:true,reason:"ИИ временно недоступен"};
