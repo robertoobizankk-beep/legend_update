@@ -1445,10 +1445,10 @@ async function testsOp(sql,profile,input){
   if(action==="review"){
     if(!leader)throw httpError("Проверять тесты может только руководство.",403);
     const id=String(input.attempt_id||""),attempt=attempts.find(a=>a.id===id),grade=Number(input.grade);
-    if(!attempt||attempt.status!=="pending_review")throw httpError("Нет попытки, ожидающей проверки.",404);
+    if(!attempt||!["pending_review","checked"].includes(attempt.status))throw httpError("Нет завершённой попытки для проверки или корректировки.",404);
     if(!Number.isInteger(grade)||grade<1||grade>5)throw httpError("Оценка должна быть от 1 до 5.",400);
     await putDoc(sql,"test_attempts",id,{...attempt,status:"checked",grade,review_comment:String(input.review_comment||"").slice(0,4000),
-      reviewed_by:profile.id,reviewed_at:now,question_reviews:Array.isArray(input.question_reviews)?input.question_reviews:[]});return {ok:true};
+      reviewed_by:profile.id,reviewed_at:now,grade_override:grade,question_reviews:Array.isArray(input.question_reviews)?input.question_reviews:[]});return {ok:true};
   }
   throw httpError("Неизвестное действие тестирования.",400);
 }
