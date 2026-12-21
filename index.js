@@ -346,7 +346,7 @@ async function leadAction(sql, profile, input) {
       construction_transferred_by: profile.id });
     await logChange(sql, lead, profile.id, "Передача коммерческого лида", `Передан ${target.full_name || target.email}: ${comment}`);
   } else if (input.action === "construction_transfer") {
-    if (!isManagerRole(profile) && profile.role !== "agent") throw httpError("Переводить лиды на строительство может только ответственный сотрудник.", 403);
+    if (!isManagerRole(profile) && profile.role !== "agent" && !isLeader(profile)) throw httpError("Переводить лиды на строительство может только ответственный сотрудник.", 403);
     if (lead.owner_id !== profile.id || (STAGE_ALIASES[lead.stage] || lead.stage) !== "Сделка" || lead.in_construction === true) {
       throw httpError("Перевод доступен только для своей карточки на этапе «Сделка» и выполняется один раз.", 409);
     }
