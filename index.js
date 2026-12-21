@@ -233,6 +233,7 @@ function profileView(profile) {
 
 function canReadLead(profile, lead) {
   if (!lead || lead.is_archived === true) return false;
+  if (lead.in_construction === true && !isLeader(profile)) return false;
   if (isLeader(profile)) return true;
   if (lead.owner_id === profile.id || lead.created_by === profile.id) return true;
   if (profile.role === "agent") {
@@ -340,11 +341,30 @@ async function leadAction(sql, profile, input) {
       comment,
       history: [...(previous.history || []), { at: now, by: profile.id, to: targetId, text: `Передано ${target.role === "boss" ? "БОССУ" : "Руководителю"}: ${comment}` }]
     };
-    await save({ owner_id: targetId, commercial_handoff: handoff, construction_stage: lead.construction_stage || "Фундамент" });
+    await save({ owner_id: targetId, commercial_handoff: handoff, in_construction: true,
+      construction_stage: lead.construction_stage || "Фундамент", construction_started_at: lead.construction_started_at || now,
+      construction_transferred_by: profile.id });
     await logChange(sql, lead, profile.id, "Передача коммерческого лида", `Передан ${target.full_name || target.email}: ${comment}`);
+  } else if (input.action === "construction_transfer") {
+    if (!isManagerRole(profile) && profile.role !== "agent") throw httpError("Переводить лиды на строительство может только ответственный сотрудник.", 403);
+    if (lead.owner_id !== profile.id || (STAGE_ALIASES[lead.stage] || lead.stage) !== "Сделка" || lead.in_construction === true) {
+      throw httpError("Перевод доступен только для своей карточки на этапе «Сделка» и выполняется один раз.", 409);
+    }
+    const targetId = String(input.target_id || "");
+    const target = await getDoc(sql, "profiles", targetId);
+    if (!target || !["boss", "admin"].includes(target.role) || target.is_active === false) {
+      throw httpError("Выберите активного БОССА или руководителя строительства.", 403);
+    }
+    const stage = String(input.stage || BOSS_STAGES[0]);
+    if (!BOSS_STAGES.includes(stage)) throw httpError("Недопустимый стартовый этап строительства.", 400);
+    await save({ owner_id: targetId, in_construction: true, construction_stage: stage,
+      construction_started_at: now, construction_transferred_at: now, construction_transferred_by: profile.id,
+      construction_sales_stage: lead.stage || "Сделка" });
+    await logChange(sql, lead, profile.id, "Передача в строительную воронку",
+      `Передан ${target.full_name || target.email || "руководителю"} на этап «${stage}»`);
   } else if (input.action === "construction_move") {
-    if (!["boss", "admin"].includes(profile.role) || lead.direction !== "Коммерческое помещение") {
-      throw httpError("Этапы строительства доступны только БОССУ и руководителю для коммерческих лидов.", 403);
+    if (!isLeader(profile) || lead.in_construction !== true) {
+      throw httpError("Управлять строительной воронкой может только БОСС или руководитель.", 403);
     }
     const from = String(lead.construction_stage || "Фундамент");
     const to = String(input.stage || "");
@@ -983,6 +1003,7 @@ async function setDocument(sql, profile, user, input) {
   if (col === "leads") {
     const old = await getDoc(sql, col, id);
     if (old?.is_archived === true) throw httpError("Карточка находится в архиве. Сначала восстановите её.", 403);
+    if (old?.in_construction === true && !isLeader(profile)) throw httpError("Карточка уже передана в строительство и доступна только БОССУ и руководителю.", 403);
     // Идентификатор попадает в HTML-обработчики, поэтому новые id строго проверяются.
     if (!old && !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw httpError("Недопустимый идентификатор.");
     const handoffComment = data.handoff_comment;
