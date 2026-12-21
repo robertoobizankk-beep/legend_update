@@ -1334,6 +1334,119 @@ async function aiAnalyticsOp(sql, profile, input) {
   }
 }
 
+
+function gradeTestPercent(percent) { return percent >= 90 ? 5 : percent >= 75 ? 4 : percent >= 60 ? 3 : percent >= 40 ? 2 : 1; }
+function testQuestionView(q, reveal) {
+  const out={id:String(q.id||""),type:q.type==="free_text"?"free_text":"single_choice",text:String(q.text||""),options:Array.isArray(q.options)?q.options:[],max_points:Number(q.max_points)||1};
+  if(reveal){out.correct_answer=String(q.correct_answer||"");out.rubric=String(q.rubric||"");} return out;
+}
+async function testFreeTextCheck(q,answer) {
+  const key=String(process.env.AI_API_KEY||"").trim(),folder=String(process.env.AI_FOLDER_ID||"").trim();
+  if(!key||!folder)return {manual:true,reason:"ИИ-проверка не настроена"};
+  const endpoint=String(process.env.AI_API_URL||"https://ai.api.cloud.yandex.net/v1/chat/completions");
+  const name=String(process.env.AI_MODEL||"yandexgpt-5.1"),model=name.startsWith("gpt://")?name:"gpt://"+folder+"/"+name;
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),25000);
+  try{
+    const response=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Api-Key "+key,"OpenAI-Project":folder},
+      body:JSON.stringify({model,temperature:0.1,messages:[
+        {role:"system",content:"Оцени учебный ответ по смыслу, не по буквальному совпадению. Синонимы и перефразирование засчитывай. Частично верный ответ получает частичные баллы. Если неоднозначно — manual_review, не ставь ноль. Верни только JSON {status:correct|partial|incorrect|manual_review,score:0..1,confidence:0..1,reason:string}."},
+        {role:"user",content:JSON.stringify({question:q.text,expected_answer:q.correct_answer,criteria:q.rubric,answer:answer})}
+      ]}),signal:controller.signal});
+    if(!response.ok)return {manual:true,reason:"ИИ временно недоступен"};
+    const data=await response.json(),raw=data.choices&&data.choices[0]&&data.choices[0].message&&data.choices[0].message.content;
+    const parsed=JSON.parse(String(raw||"").trim()),confidence=Math.max(0,Math.min(1,Number(parsed.confidence)||0)),score=Math.max(0,Math.min(1,Number(parsed.score)||0));
+    if(parsed.status==="manual_review"||confidence<0.75||!["correct","partial","incorrect"].includes(parsed.status))return {manual:true,reason:String(parsed.reason||"Нужна ручная проверка")};
+    return {manual:false,status:parsed.status,score:parsed.status==="incorrect"?0:score,reason:String(parsed.reason||"")};
+  }catch(e){return {manual:true,reason:"Не удалось надёжно оценить смысл ответа"}}
+  finally{clearTimeout(timer)}
+}
+async function testsOp(sql,profile,input){
+  if(profile.role==="agent")throw httpError("Тестирование доступно менеджерам и руководству. Агентам доступ закрыт.",403);
+  const leader=isLeader(profile),manager=isManagerRole(profile);if(!leader&&!manager)throw httpError("Недостаточно прав для тестирования.",403);
+  const action=String(input.action||"list"),tests=await getCollection(sql,"tests"),attempts=await getCollection(sql,"test_attempts");
+  const now=new Date().toISOString(),managers=(await getCollection(sql,"profiles")).filter(p=>isManagerRole(p)&&p.is_active!==false);
+  const cleanAttempt=a=>{const t=tests.find(x=>x.id===a.test_id);return {id:a.id,test_id:a.test_id,test_title:t?t.title:a.test_title,
+    manager_id:a.manager_id,manager_name:a.manager_name,status:a.status,started_at:a.started_at,submitted_at:a.submitted_at,
+    reviewed_at:a.reviewed_at||null,grade:a.grade===undefined?null:a.grade,percent:a.percent===undefined?null:a.percent,
+    review_comment:a.review_comment||"",answers:a.answers||[],questions:(a.questions_snapshot||[]).map(q=>testQuestionView(q,leader))};};
+  if(action==="list"){
+    const visibleTests=tests.filter(t=>leader||(t.status==="published"&&(t.assigned_to||[]).includes(profile.id))).map(t=>({
+      id:t.id,title:t.title,description:t.description||"",status:t.status,due_at:t.due_at||null,assigned_to:leader?(t.assigned_to||[]):undefined,
+      assigned_count:(t.assigned_to||[]).length,question_count:(t.questions||[]).length,version:t.version||1,created_at:t.created_at,
+      questions:leader?(t.questions||[]).map(q=>testQuestionView(q,true)):undefined}));
+    return {tests:visibleTests,attempts:attempts.filter(a=>leader||a.manager_id===profile.id).map(cleanAttempt),
+      managers:leader?managers.map(p=>({id:p.id,name:p.full_name||p.email})):[]};
+  }
+  if(action==="create"||action==="update"){
+    if(!leader)throw httpError("Создавать тесты может только БОСС или руководитель.",403);
+    const d=input.test||{},title=String(d.title||"").trim(),questions=Array.isArray(d.questions)?d.questions:[];
+    if(!title||!questions.length||questions.length>50)throw httpError("Укажите название и от 1 до 50 вопросов.",400);
+    const normalized=questions.map((q,i)=>{
+      const type=q.type==="free_text"?"free_text":"single_choice",text=String(q.text||"").trim();
+      const options=type==="single_choice"&&Array.isArray(q.options)?q.options.map(x=>String(x).trim()).filter(Boolean).slice(0,10):[];
+      const correct=String(q.correct_answer||"").trim(),rubric=String(q.rubric||"").trim();
+      if(!text)throw httpError("Не заполнен вопрос "+(i+1),400);
+      if(type==="single_choice"&&(options.length<2||!options.includes(correct)))throw httpError("Вопрос "+(i+1)+": проверьте варианты и правильный ответ.",400);
+      if(type==="free_text"&&(!correct||!rubric))throw httpError("Для открытого вопроса задайте эталонный ответ и критерии оценки.",400);
+      return {id:String(q.id||randomUUID()),type,text,options,correct_answer:correct,rubric,max_points:Math.max(1,Math.min(100,Number(q.max_points)||1))};
+    });
+    const id=action==="update"?String(input.id||""):randomUUID(),old=action==="update"?tests.find(t=>t.id===id):null;
+    if(action==="update"&&!old)throw httpError("Тест не найден.",404);
+    if(old&&attempts.some(a=>a.test_id===id&&a.status!=="in_progress"))throw httpError("Нельзя менять тест после отправки ответов. Создайте новый тест.",409);
+    const record={...(old||{}),id,title,description:String(d.description||""),questions:normalized,status:old?old.status:"draft",
+      assigned_to:old?old.assigned_to||[]:[],due_at:old?old.due_at||null:null,created_by:old?old.created_by:profile.id,
+      created_at:old?old.created_at:now,updated_at:now,version:(old?old.version||0:0)+1};
+    await putDoc(sql,"tests",id,record);return {ok:true,id};
+  }
+  if(action==="publish"){
+    if(!leader)throw httpError("Публиковать тесты может только руководство.",403);
+    const id=String(input.id||""),test=tests.find(t=>t.id===id),assigned=Array.isArray(input.assigned_to)?Array.from(new Set(input.assigned_to.map(String))):[];
+    if(!test)throw httpError("Тест не найден.",404);
+    if(!assigned.length||assigned.some(id=>!managers.some(p=>p.id===id)))throw httpError("Назначьте тест хотя бы одному активному менеджеру.",400);
+    const due=String(input.due_at||"");if(due&&!/^\d{4}-\d{2}-\d{2}$/.test(due))throw httpError("Некорректный срок.",400);
+    await putDoc(sql,"tests",id,{...test,status:"published",assigned_to:assigned,due_at:due||null,published_at:now,updated_at:now});return {ok:true};
+  }
+  if(action==="start"){
+    if(!manager)throw httpError("Проходить тесты могут только менеджеры.",403);
+    const id=String(input.id||""),test=tests.find(t=>t.id===id);
+    if(!test||test.status!=="published"||!(test.assigned_to||[]).includes(profile.id))throw httpError("Тест вам не назначен.",403);
+    if(test.due_at&&test.due_at<now.slice(0,10))throw httpError("Срок прохождения истёк.",409);
+    const active=attempts.find(a=>a.test_id===id&&a.manager_id===profile.id&&a.status==="in_progress");
+    if(active)return {attempt:{id:active.id,test_id:id,test_title:test.title,status:active.status,questions:active.questions_snapshot.map(q=>testQuestionView(q,false))}};
+    const attempt={id:randomUUID(),test_id:id,test_title:test.title,manager_id:profile.id,manager_name:profile.full_name||profile.email,
+      status:"in_progress",started_at:now,questions_snapshot:(test.questions||[]).map(q=>({...q})),answers:[]};
+    await putDoc(sql,"test_attempts",attempt.id,attempt);
+    return {attempt:{id:attempt.id,test_id:id,test_title:test.title,status:attempt.status,questions:attempt.questions_snapshot.map(q=>testQuestionView(q,false))}};
+  }
+  if(action==="submit"){
+    if(!manager)throw httpError("Отправлять ответы может только менеджер.",403);
+    const id=String(input.attempt_id||""),attempt=attempts.find(a=>a.id===id);
+    if(!attempt||attempt.manager_id!==profile.id)throw httpError("Попытка не найдена.",404);
+    if(attempt.status!=="in_progress")throw httpError("Ответы уже отправлены и заблокированы.",409);
+    const supplied=input.answers&&typeof input.answers==="object"?input.answers:{},answers=[],reviewIds=[];let points=0,total=0;
+    for(const q of attempt.questions_snapshot||[]){
+      const value=String(supplied[q.id]||"").trim().slice(0,10000),max=Number(q.max_points)||1;total+=max;
+      if(q.type==="single_choice"){const ok=value===String(q.correct_answer||""),earned=ok?max:0;points+=earned;answers.push({question_id:q.id,answer:value,auto_status:ok?"correct":"incorrect",points:earned,max_points:max});}
+      else{const check=await testFreeTextCheck(q,value);if(check.manual){reviewIds.push(q.id);answers.push({question_id:q.id,answer:value,auto_status:"manual_review",review_hint:check.reason,points:null,max_points:max});}
+        else{const earned=Math.round(max*check.score*100)/100;points+=earned;answers.push({question_id:q.id,answer:value,auto_status:check.status,auto_reason:check.reason,points:earned,max_points:max});}}
+    }
+    const percent=total?Math.round(points/total*100):0,checked=reviewIds.length===0;
+    await putDoc(sql,"test_attempts",id,{...attempt,answers,auto_points:points,total_points:total,percent,status:checked?"checked":"pending_review",
+      grade:checked?gradeTestPercent(percent):null,submitted_at:now,needs_review_question_ids:reviewIds});
+    return {ok:true,status:checked?"checked":"pending_review",percent:checked?percent:null,grade:checked?gradeTestPercent(percent):null,
+      message:checked?"Тест проверен автоматически.":"Ответы отправлены. Неоднозначные ответы проверит руководство."};
+  }
+  if(action==="review"){
+    if(!leader)throw httpError("Проверять тесты может только руководство.",403);
+    const id=String(input.attempt_id||""),attempt=attempts.find(a=>a.id===id),grade=Number(input.grade);
+    if(!attempt||attempt.status!=="pending_review")throw httpError("Нет попытки, ожидающей проверки.",404);
+    if(!Number.isInteger(grade)||grade<1||grade>5)throw httpError("Оценка должна быть от 1 до 5.",400);
+    await putDoc(sql,"test_attempts",id,{...attempt,status:"checked",grade,review_comment:String(input.review_comment||"").slice(0,4000),
+      reviewed_by:profile.id,reviewed_at:now,question_reviews:Array.isArray(input.question_reviews)?input.question_reviews:[]});return {ok:true};
+  }
+  throw httpError("Неизвестное действие тестирования.",400);
+}
+
 async function archivedLeadsOp(sql, profile) {
   if (!isLeader(profile)) throw httpError("Архив доступен только руководителю и БОССУ.", 403);
   const [leads, profiles] = await Promise.all([getCollection(sql, "leads"), getCollection(sql, "profiles")]);
@@ -1604,6 +1717,7 @@ export async function handler(event) {
     if (input.op === "push_unsubscribe") return response(200, await pushUnsubscribeOp(sql, profile, input), event);
 
     if (input.op === "all") return response(200, await getAllForUser(sql, profile), event);
+    if (input.op === "tests") return response(200, await testsOp(sql, profile, input), event);
     if (input.op === "archived_leads") return response(200, await archivedLeadsOp(sql, profile), event);
     if (input.op === "automation_scan") return response(200, await automationScanOp(sql, profile), event);
     if (input.op === "ai_daily_plan") return response(200, await aiDailyPlanOp(sql, profile), event);
