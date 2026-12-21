@@ -233,7 +233,7 @@ function profileView(profile) {
 
 function canReadLead(profile, lead) {
   if (!lead || lead.is_archived === true) return false;
-  if (lead.in_construction === true && !isLeader(profile)) return false;
+  if ((lead.in_construction === true || lead.commercial_handoff?.status === "transferred") && !isLeader(profile)) return false;
   if (isLeader(profile)) return true;
   if (lead.owner_id === profile.id || lead.created_by === profile.id) return true;
   if (profile.role === "agent") {
@@ -1052,7 +1052,10 @@ async function setDocument(sql, profile, user, input) {
           if (!ownerProfile) throw httpError("Для коммерческой заявки агента ответственным необходимо назначить активного БОССА.", 403);
           commercialBossTransfer = true;
           data.commercial_handoff = { by: user.id, from_role: "agent", at: new Date().toISOString(), status: "transferred" };
+          data.in_construction = true;
           data.construction_stage = "Фундамент";
+          data.construction_started_at = new Date().toISOString();
+          data.construction_transferred_by = user.id;
         } else if (profile.role !== "agent" && data.owner_id !== user.id) {
           throw httpError("Менеджер может создавать лиды только на себя.", 403);
         }
